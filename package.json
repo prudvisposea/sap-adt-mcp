@@ -1,0 +1,23 @@
+{
+  "name": "sap-adt-mcp",
+  "version": "1.0.0",
+  "description": "MCP Server for SAP ADT REST API - enables Claude Code to interact with SAP ABAP systems",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsc && node dist/index.js"
+  },
+  "keywords": ["mcp", "sap", "adt", "abap"],
+  "author": "Prudvi (SPOSEA)",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "node-fetch": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/node-fetch": "^2.6.11",
+    "typescript": "^5.3.3"
+  }
+}

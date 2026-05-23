@@ -1,0 +1,531 @@
+import fetch, { RequestInit, Response, Headers } from "node-fetch";
+import https from "https";
+
+interface AdtConfig {
+  url: string;
+  username: string;
+  password: string;
+  client: string;
+  language?: string;
+}
+
+interface LockResult {
+  lockHandle: string;
+  corrNr?: string;
+  isLocal: boolean;
+}
+
+/**
+ * SAP ADT REST API Client
+ * Handles session management, CSRF tokens, cookie persistence, and object locking.
+ */
+export class AdtClient {
+  private config: AdtConfig;
+  private csrfToken: string = "";
+  private cookies: Map<string, string> = new Map();
+  private agent: https.Agent;
+
+  constructor(config: AdtConfig) {
+    this.config = config;
+    this.agent = new https.Agent({ rejectUnauthorized: false });
+  }
+
+  // ── Cookie Management ──────────────────────────────────────────────
+
+  private parseCookies(response: Response): void {
+    const setCookies = response.headers.raw()["set-cookie"];
+    if (!setCookies) return;
+    for (const cookie of setCookies) {
+      const [nameValue] = cookie.split(";");
+      const eqIdx = nameValue.indexOf("=");
+      if (eqIdx > 0) {
+        const name = nameValue.substring(0, eqIdx).trim();
+        const value = nameValue.substring(eqIdx + 1).trim();
+        this.cookies.set(name, value);
+      }
+    }
+  }
+
+  private getCookieHeader(): string {
+    return Array.from(this.cookies.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join("; ");
+  }
+
+  // ── HTTP Helpers ───────────────────────────────────────────────────
+
+  private getAuthHeader(): string {
+    const creds = Buffer.from(
+      `${this.config.username}:${this.config.password}`
+    ).toString("base64");
+    return `Basic ${creds}`;
+  }
+
+  private baseHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      Authorization: this.getAuthHeader(),
+      "sap-client": this.config.client,
+      "X-sap-adt-sessiontype": "stateful",
+    };
+    if (this.config.language) {
+      headers["sap-language"] = this.config.language;
+    }
+    const cookieStr = this.getCookieHeader();
+    if (cookieStr) {
+      headers["Cookie"] = cookieStr;
+    }
+    return headers;
+  }
+
+  private async request(
+    method: string,
+    path: string,
+    extraHeaders?: Record<string, string>,
+    body?: string | Buffer
+  ): Promise<Response> {
+    const url = `${this.config.url}${path}`;
+    const headers = { ...this.baseHeaders(), ...extraHeaders };
+
+    const opts: RequestInit = {
+      method,
+      headers,
+      agent: this.agent,
+    };
+    if (body) {
+      opts.body = body;
+    }
+
+    const resp = await fetch(url, opts);
+    this.parseCookies(resp);
+    return resp;
+  }
+
+  // ── CSRF Token ─────────────────────────────────────────────────────
+
+  async fetchCsrfToken(): Promise<string> {
+    const resp = await this.request(
+      "GET",
+      "/sap/bc/adt/discovery",
+      {
+        "X-CSRF-Token": "Fetch",
+        Accept: "application/atomsvc+xml",
+      }
+    );
+    this.csrfToken = resp.headers.get("x-csrf-token") || "";
+    return this.csrfToken;
+  }
+
+  private async ensureCsrf(): Promise<string> {
+    if (!this.csrfToken) {
+      await this.fetchCsrfToken();
+    }
+    return this.csrfToken;
+  }
+
+  // ── Lock / Unlock ──────────────────────────────────────────────────
+
+  async lock(objectPath: string): Promise<LockResult> {
+    const csrf = await this.ensureCsrf();
+    const resp = await this.request(
+      "POST",
+      `${objectPath}?_action=LOCK&accessMode=MODIFY`,
+      {
+        "X-CSRF-Token": csrf,
+        Accept: "application/vnd.sap.as+xml",
+      }
+    );
+
+    if (resp.status === 403) {
+      // CSRF might have expired — refresh and retry once
+      await this.fetchCsrfToken();
+      const retryResp = await this.request(
+        "POST",
+        `${objectPath}?_action=LOCK&accessMode=MODIFY`,
+        {
+          "X-CSRF-Token": this.csrfToken,
+          Accept: "application/vnd.sap.as+xml",
+        }
+      );
+      if (!retryResp.ok) {
+        const text = await retryResp.text();
+        throw new Error(`Lock failed (${retryResp.status}): ${extractMessage(text)}`);
+      }
+      return parseLockResponse(await retryResp.text());
+    }
+
+    if (!resp.ok) {
+      const text = await resp.text();
+      throw new Error(`Lock failed (${resp.status}): ${extractMessage(text)}`);
+    }
+
+    return parseLockResponse(await resp.text());
+  }
+
+  async unlock(objectPath: string): Promise<void> {
+    const csrf = await this.ensureCsrf();
+    await this.request(
+      "POST",
+      `${objectPath}?_action=UNLOCK`,
+      {
+        "X-CSRF-Token": csrf,
+        Accept: "application/vnd.sap.as+xml",
+      }
+    );
+  }
+
+  // ── Source Code Operations ─────────────────────────────────────────
+
+  async readSource(programName: string): Promise<string> {
+    const name = programName.toLowerCase();
+    const resp = await this.request(
+      "GET",
+      `/sap/bc/adt/programs/programs/${name}/source/main`,
+      { Accept: "text/plain" }
+    );
+    if (!resp.ok) {
+      const text = await resp.text();
+      throw new Error(`Read failed (${resp.status}): ${extractMessage(text)}`);
+    }
+    return resp.text();
+  }
+
+  async writeSource(programName: string, source: string): Promise<string> {
+    const name = programName.toLowerCase();
+    const objectPath = `/sap/bc/adt/programs/programs/${name}`;
+
+    // 1. Ensure CSRF
+    await this.fetchCsrfToken();
+
+    // 2. Lock
+    const lockResult = await this.lock(objectPath);
+
+    try {
+      // 3. PUT source
+      const resp = await this.request(
+        "PUT",
+        `/sap/bc/adt/programs/programs/${name}/source/main?lockHandle=${encodeURIComponent(lockResult.lockHandle)}`,
+        {
+          "X-CSRF-Token": this.csrfToken,
+          "Content-Type": "text/plain; charset=utf-8",
+        },
+        Buffer.from(source, "utf-8")
+      );
+
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Write failed (${resp.status}): ${extractMessage(text)}`);
+      }
+
+      return `Source code written successfully (${source.split("\n").length} lines)`;
+    } finally {
+      // 4. Always unlock
+      try {
+        await this.unlock(objectPath);
+      } catch {
+        // Ignore unlock errors
+      }
+    }
+  }
+
+  // ── Activation ─────────────────────────────────────────────────────
+
+  async activate(
+    objectUri: string,
+    objectName: string
+  ): Promise<string> {
+    const csrf = await this.ensureCsrf();
+    const body = `<?xml version="1.0" encoding="UTF-8"?>
+<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core">
+<adtcore:objectReference adtcore:uri="${objectUri}" adtcore:name="${objectName.toUpperCase()}"/>
+</adtcore:objectReferences>`;
+
+    const resp = await this.request(
+      "POST",
+      "/sap/bc/adt/activation?method=activate&preauditRequested=true",
+      {
+        "X-CSRF-Token": csrf,
+        "Content-Type": "application/xml",
+        Accept: "application/xml",
+      },
+      body
+    );
+
+    if (resp.status === 403) {
+      // CSRF refresh + retry
+      await this.fetchCsrfToken();
+      const retryResp = await this.request(
+        "POST",
+        "/sap/bc/adt/activation?method=activate&preauditRequested=true",
+        {
+          "X-CSRF-Token": this.csrfToken,
+          "Content-Type": "application/xml",
+          Accept: "application/xml",
+        },
+        body
+      );
+      if (!retryResp.ok) {
+        const text = await retryResp.text();
+        throw new Error(`Activation failed (${retryResp.status}): ${extractMessage(text)}`);
+      }
+      return `${objectName.toUpperCase()} activated successfully`;
+    }
+
+    if (!resp.ok) {
+      const text = await resp.text();
+      throw new Error(`Activation failed (${resp.status}): ${extractMessage(text)}`);
+    }
+
+    return `${objectName.toUpperCase()} activated successfully`;
+  }
+
+  async activateProgram(programName: string): Promise<string> {
+    const name = programName.toLowerCase();
+    const objectPath = `/sap/bc/adt/programs/programs/${name}`;
+
+    // Force-unlock before activation in case a stale lock exists
+    try {
+      await this.unlock(objectPath);
+    } catch {
+      // Ignore — no lock to release
+    }
+
+    return this.activate(objectPath, programName);
+  }
+
+  // ── Create Program ─────────────────────────────────────────────────
+
+  async createProgram(
+    programName: string,
+    description: string,
+    packageName: string
+  ): Promise<string> {
+    const name = programName.toLowerCase();
+    const csrf = await this.ensureCsrf();
+
+    const body = `<?xml version="1.0" encoding="UTF-8"?>
+<program:abapProgram xmlns:program="http://www.sap.com/adt/programs/programs"
+  xmlns:adtcore="http://www.sap.com/adt/core"
+  adtcore:description="${escapeXml(description)}"
+  adtcore:language="EN"
+  adtcore:name="${name.toUpperCase()}"
+  adtcore:type="PROG/P"
+  adtcore:masterLanguage="EN"
+  adtcore:masterSystem="LOCAL"
+  adtcore:responsible="${this.config.username.toUpperCase()}">
+  <adtcore:packageRef adtcore:name="${packageName.toUpperCase()}"/>
+</program:abapProgram>`;
+
+    const resp = await this.request(
+      "POST",
+      "/sap/bc/adt/programs/programs",
+      {
+        "X-CSRF-Token": csrf,
+        "Content-Type": "application/vnd.sap.adt.programs.programs.v2+xml",
+        Accept: "application/vnd.sap.adt.programs.programs.v2+xml",
+      },
+      body
+    );
+
+    if (resp.status === 403) {
+      await this.fetchCsrfToken();
+      const retryResp = await this.request(
+        "POST",
+        "/sap/bc/adt/programs/programs",
+        {
+          "X-CSRF-Token": this.csrfToken,
+          "Content-Type": "application/vnd.sap.adt.programs.programs.v2+xml",
+          Accept: "application/vnd.sap.adt.programs.programs.v2+xml",
+        },
+        body
+      );
+      if (!retryResp.ok) {
+        const text = await retryResp.text();
+        throw new Error(`Create failed (${retryResp.status}): ${extractMessage(text)}`);
+      }
+      return `Program ${name.toUpperCase()} created in package ${packageName.toUpperCase()}`;
+    }
+
+    if (!resp.ok) {
+      const text = await resp.text();
+      throw new Error(`Create failed (${resp.status}): ${extractMessage(text)}`);
+    }
+
+    return `Program ${name.toUpperCase()} created in package ${packageName.toUpperCase()}`;
+  }
+
+  // ── Search ─────────────────────────────────────────────────────────
+
+  async searchObject(query: string, maxResults: number = 20): Promise<string> {
+    const resp = await this.request(
+      "GET",
+      `/sap/bc/adt/repository/informationsystem/search?operation=quickSearch&query=${encodeURIComponent(query)}&maxResults=${maxResults}`,
+      { Accept: "application/xml" }
+    );
+
+    if (!resp.ok) {
+      const text = await resp.text();
+      throw new Error(`Search failed (${resp.status}): ${extractMessage(text)}`);
+    }
+
+    const xml = await resp.text();
+    const parsed = parseSearchResults(xml);
+    if (parsed === "No objects found.") {
+      return `No objects found.\n\n[DEBUG] Raw response (first 800 chars):\n${xml.substring(0, 800)}`;
+    }
+    return parsed;
+  }
+
+  // ── List Package Contents ──────────────────────────────────────────
+
+  async listPackage(packageName: string): Promise<string> {
+    const csrf = await this.ensureCsrf();
+    const path = `/sap/bc/adt/repository/nodestructure?parent_name=${encodeURIComponent(packageName.toUpperCase())}&parent_type=DEVC%2FK&withShortDescriptions=true`;
+    const resp = await this.request(
+      "POST",
+      path,
+      {
+        "X-CSRF-Token": csrf,
+        Accept: "application/vnd.sap.as+xml",
+        "Content-Type": "application/vnd.sap.as+xml",
+      }
+    );
+
+    if (resp.status === 403) {
+      await this.fetchCsrfToken();
+      const retryResp = await this.request(
+        "POST",
+        path,
+        {
+          "X-CSRF-Token": this.csrfToken,
+          Accept: "application/vnd.sap.as+xml",
+          "Content-Type": "application/vnd.sap.as+xml",
+        }
+      );
+      if (!retryResp.ok) {
+        const text = await retryResp.text();
+        throw new Error(`List package failed (${retryResp.status}): ${extractMessage(text)}`);
+      }
+      return parsePackageContents(await retryResp.text());
+    }
+
+    if (!resp.ok) {
+      const text = await resp.text();
+      throw new Error(`List package failed (${resp.status}): ${extractMessage(text)}`);
+    }
+
+    const xml = await resp.text();
+    return parsePackageContents(xml);
+  }
+
+  // ── Connection Test ────────────────────────────────────────────────
+
+  async testConnection(): Promise<string> {
+    try {
+      const resp = await this.request(
+        "GET",
+        "/sap/bc/adt/discovery",
+        { Accept: "application/atomsvc+xml" }
+      );
+      if (resp.ok) {
+        return `Connected to ${this.config.url} as ${this.config.username} (client ${this.config.client})`;
+      }
+      return `Connection failed: HTTP ${resp.status}`;
+    } catch (err: any) {
+      return `Connection error: ${err.message}`;
+    }
+  }
+}
+
+// ── XML Helpers ────────────────────────────────────────────────────────
+
+function extractMessage(xml: string): string {
+  const match = xml.match(/<message[^>]*>([^<]+)<\/message>/);
+  return match ? match[1] : xml.substring(0, 200);
+}
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function parseLockResponse(xml: string): LockResult {
+  const handleMatch = xml.match(/<LOCK_HANDLE>([^<]+)<\/LOCK_HANDLE>/);
+  const corrMatch = xml.match(/<CORRNR>([^<]*)<\/CORRNR>/);
+  const localMatch = xml.match(/<IS_LOCAL>([^<]*)<\/IS_LOCAL>/);
+
+  if (!handleMatch) {
+    throw new Error(`No lock handle in response: ${xml.substring(0, 200)}`);
+  }
+
+  return {
+    lockHandle: handleMatch[1],
+    corrNr: corrMatch?.[1] || undefined,
+    isLocal: localMatch?.[1] === "X",
+  };
+}
+
+function parseSearchResults(xml: string): string {
+  const results: string[] = [];
+
+  // Extract each objectReference element first, then pick attributes in any order
+  const elementRegex = /<adtcore:objectReference\b([^>]*?)\/?>/g;
+  let elementMatch;
+  while ((elementMatch = elementRegex.exec(xml)) !== null) {
+    const attrs = elementMatch[1];
+    const name = attrs.match(/adtcore:name="([^"]*)"/)?.[1] ?? "";
+    const type = attrs.match(/adtcore:type="([^"]*)"/)?.[1] ?? "";
+    const uri  = attrs.match(/adtcore:uri="([^"]*)"/)?.[1] ?? "";
+    if (name && type) {
+      results.push(`${type} | ${name} | ${uri}`);
+    }
+  }
+
+  if (results.length === 0) {
+    // Fallback: older systems use OBJECT_NAME/OBJECT_TYPE element content
+    const altRegex = /OBJECT_NAME>([^<]+)<.*?OBJECT_TYPE>([^<]+)<.*?ADT_URI>([^<]+)</gs;
+    let match;
+    while ((match = altRegex.exec(xml)) !== null) {
+      results.push(`${match[2]} | ${match[1]} | ${match[3]}`);
+    }
+  }
+
+  return results.length > 0
+    ? `Found ${results.length} objects:\nType | Name | URI\n${results.join("\n")}`
+    : "No objects found.";
+}
+
+function parsePackageContents(xml: string): string {
+  const results: string[] = [];
+
+  // Standard ADT format: adtcore namespace attributes in any order
+  const elementRegex = /<adtcore:objectReference\b([^>]*?)\/?>/g;
+  let elementMatch;
+  while ((elementMatch = elementRegex.exec(xml)) !== null) {
+    const attrs = elementMatch[1];
+    const name = attrs.match(/adtcore:name="([^"]*)"/)?.[1] ?? "";
+    const type = attrs.match(/adtcore:type="([^"]*)"/)?.[1] ?? "";
+    const desc = attrs.match(/adtcore:description="([^"]*)"/)?.[1] ?? "";
+    if (name && type) {
+      results.push(`${type} | ${name} | ${desc}`);
+    }
+  }
+
+  if (results.length === 0) {
+    // Fallback: older format with unqualified attribute names
+    const oldRegex = /OBJECT_TYPE="([^"]*)"[^>]*OBJECT_NAME="([^"]*)"[^>]*(?:DESCRIPTION="([^"]*)")?/g;
+    let match;
+    while ((match = oldRegex.exec(xml)) !== null) {
+      if (match[1] && match[2]) {
+        results.push(`${match[1]} | ${match[2]} | ${match[3] ?? ""}`);
+      }
+    }
+  }
+
+  return results.length > 0
+    ? `Package contents (${results.length} objects):\nType | Name | Description\n${results.join("\n")}`
+    : "Package is empty or not found.";
+}
