@@ -4,6 +4,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const mcp_js_1 = require("@modelcontextprotocol/sdk/server/mcp.js");
 const stdio_js_1 = require("@modelcontextprotocol/sdk/server/stdio.js");
 const zod_1 = require("zod");
+const fs_1 = require("fs");
 const adt_client_js_1 = require("./adt-client.js");
 // ── Configuration ────────────────────────────────────────────────────
 function getConfig() {
@@ -16,7 +17,20 @@ function getConfig() {
         console.error("Missing required environment variables: SAP_URL, SAP_USER, SAP_PASSWORD");
         process.exit(1);
     }
-    return { url, username, password, client, language };
+    // Default deny: writes only when the value is exactly "true".
+    const allowWrites = process.env.SAP_ALLOW_WRITES === "true";
+    // Optional corporate CA (PEM file). Added to the trusted roots for this server only; never disables verification.
+    let ca;
+    if (process.env.SAP_CA_FILE) {
+        try {
+            ca = (0, fs_1.readFileSync)(process.env.SAP_CA_FILE, "utf8");
+        }
+        catch {
+            console.error("SAP_CA_FILE is set but cannot be read.");
+            process.exit(1);
+        }
+    }
+    return { url, username, password, client, language, allowWrites, ca };
 }
 // ── Server Setup ─────────────────────────────────────────────────────
 const server = new mcp_js_1.McpServer({
@@ -25,6 +39,13 @@ const server = new mcp_js_1.McpServer({
 });
 const config = getConfig();
 const adt = new adt_client_js_1.AdtClient(config);
+// Write-capable tools are not even registered unless writes are enabled (the client also blocks them).
+const registerWriteTool = config.allowWrites
+    ? server.tool.bind(server)
+    : (() => undefined);
+if (!config.allowWrites) {
+    console.error("sap-adt: read-only mode (SAP_ALLOW_WRITES is not 'true'); write tools are not registered.");
+}
 // ── Tool: Test Connection ────────────────────────────────────────────
 server.tool("sap_test_connection", "Test the connection to the SAP system and verify credentials", {}, async () => {
     try {
@@ -57,7 +78,7 @@ server.tool("sap_read_source", "Read the ABAP source code of a program from the 
     }
 });
 // ── Tool: Write Source ───────────────────────────────────────────────
-server.tool("sap_write_source", "Write/push ABAP source code to an existing program in SAP. Handles locking and unlocking automatically.", {
+registerWriteTool("sap_write_source", "Write/push ABAP source code to an existing program in SAP. Handles locking and unlocking automatically.", {
     program_name: zod_1.z
         .string()
         .describe("ABAP program name (e.g., ZREP_SALES_OVERVIEW)"),
@@ -74,7 +95,7 @@ server.tool("sap_write_source", "Write/push ABAP source code to an existing prog
     }
 });
 // ── Tool: Activate Program ───────────────────────────────────────────
-server.tool("sap_activate", "Activate an ABAP program in the SAP system", {
+registerWriteTool("sap_activate", "Activate an ABAP program in the SAP system", {
     program_name: zod_1.z
         .string()
         .describe("ABAP program name to activate (e.g., ZREP_SALES_OVERVIEW)"),
@@ -88,7 +109,7 @@ server.tool("sap_activate", "Activate an ABAP program in the SAP system", {
     }
 });
 // ── Tool: Create Program ─────────────────────────────────────────────
-server.tool("sap_create_program", "Create a new ABAP program in the SAP system under a specified package", {
+registerWriteTool("sap_create_program", "Create a new ABAP program in the SAP system under a specified package", {
     program_name: zod_1.z
         .string()
         .describe("New program name (e.g., ZREP_MATERIAL_LIST)"),
@@ -141,7 +162,7 @@ server.tool("sap_list_package", "List all objects inside a SAP package (e.g., $T
     }
 });
 // ── Tool: Full Deploy (Create + Write + Activate) ────────────────────
-server.tool("sap_deploy_program", "Full deployment: create a new ABAP program, write source code, and activate it in one step", {
+registerWriteTool("sap_deploy_program", "Full deployment: create a new ABAP program, write source code, and activate it in one step", {
     program_name: zod_1.z
         .string()
         .describe("Program name (e.g., ZREP_NEW_REPORT)"),

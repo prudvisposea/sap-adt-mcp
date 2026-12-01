@@ -3,6 +3,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { readFileSync } from "fs";
 import { AdtClient } from "./adt-client.js";
 
 // ── Configuration ────────────────────────────────────────────────────
@@ -21,7 +22,21 @@ function getConfig() {
     process.exit(1);
   }
 
-  return { url, username, password, client, language };
+  // Default deny: writes only when the value is exactly "true".
+  const allowWrites = process.env.SAP_ALLOW_WRITES === "true";
+
+  // Optional corporate CA (PEM file). Added to the trusted roots for this server only; never disables verification.
+  let ca: string | undefined;
+  if (process.env.SAP_CA_FILE) {
+    try {
+      ca = readFileSync(process.env.SAP_CA_FILE, "utf8");
+    } catch {
+      console.error("SAP_CA_FILE is set but cannot be read.");
+      process.exit(1);
+    }
+  }
+
+  return { url, username, password, client, language, allowWrites, ca };
 }
 
 // ── Server Setup ─────────────────────────────────────────────────────
@@ -33,6 +48,14 @@ const server = new McpServer({
 
 const config = getConfig();
 const adt = new AdtClient(config);
+
+// Write-capable tools are not even registered unless writes are enabled (the client also blocks them).
+const registerWriteTool: typeof server.tool = config.allowWrites
+  ? server.tool.bind(server)
+  : ((() => undefined) as unknown as typeof server.tool);
+if (!config.allowWrites) {
+  console.error("sap-adt: read-only mode (SAP_ALLOW_WRITES is not 'true'); write tools are not registered.");
+}
 
 // ── Tool: Test Connection ────────────────────────────────────────────
 
@@ -79,7 +102,7 @@ server.tool(
 
 // ── Tool: Write Source ───────────────────────────────────────────────
 
-server.tool(
+registerWriteTool(
   "sap_write_source",
   "Write/push ABAP source code to an existing program in SAP. Handles locking and unlocking automatically.",
   {
@@ -102,7 +125,7 @@ server.tool(
 
 // ── Tool: Activate Program ───────────────────────────────────────────
 
-server.tool(
+registerWriteTool(
   "sap_activate",
   "Activate an ABAP program in the SAP system",
   {
@@ -122,7 +145,7 @@ server.tool(
 
 // ── Tool: Create Program ─────────────────────────────────────────────
 
-server.tool(
+registerWriteTool(
   "sap_create_program",
   "Create a new ABAP program in the SAP system under a specified package",
   {
@@ -197,7 +220,7 @@ server.tool(
 
 // ── Tool: Full Deploy (Create + Write + Activate) ────────────────────
 
-server.tool(
+registerWriteTool(
   "sap_deploy_program",
   "Full deployment: create a new ABAP program, write source code, and activate it in one step",
   {
