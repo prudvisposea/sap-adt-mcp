@@ -1,5 +1,6 @@
 import fetch, { RequestInit, Response, Headers } from "node-fetch";
 import https from "https";
+import tls from "tls";
 
 interface AdtConfig {
   url: string;
@@ -7,6 +8,64 @@ interface AdtConfig {
   password: string;
   client: string;
   language?: string;
+  /** Default deny. Only the exact value `true` (set by the caller) enables writes. */
+  allowWrites?: boolean;
+  /** Extra trusted CA certificate(s) in PEM, for a corporate CA. Added to the public roots. */
+  ca?: string | string[];
+}
+
+/** Thrown before any network call when a write is attempted while writes are disabled. */
+export class WriteBlockedError extends Error {
+  constructor(method: string, path: string) {
+    super(
+      `Write blocked: ${method} ${path.split("?")[0]} is not permitted while SAP_ALLOW_WRITES is not "true" (default deny).`
+    );
+    this.name = "WriteBlockedError";
+  }
+}
+
+/**
+ * Pure allowlist of requests that cannot change anything on the SAP system.
+ * Everything else counts as a write (PUT, DELETE, PATCH, lock/unlock, activation, create).
+ */
+export function isReadOnlyRequest(
+  method: string,
+  path: string,
+  headers?: Record<string, string>
+): boolean {
+  const m = method.toUpperCase();
+  // Decode twice so %5Faction / %252e%252e cannot hide from the checks; undecodable input is denied.
+  let p: string;
+  try {
+    p = decodeURIComponent(decodeURIComponent(path)).toLowerCase();
+  } catch {
+    return false;
+  }
+  if (p.includes("..") || p.includes("\\") || p.includes("//") || p.includes("\0")) return false;
+  if (!p.startsWith("/sap/bc/adt/")) return false; // unknown services are never treated as read-only
+  if (/[?&;]_action=/.test(p) || /accessmode=modify/.test(p)) return false;
+  // A method-override header could turn a "read" into a write on the server side.
+  if (headers) {
+    for (const k of Object.keys(headers)) {
+      if (/^x-(http-)?method(-override)?$/i.test(k) || /^x-http-method-override$/i.test(k)) return false;
+    }
+  }
+  if (m === "GET" || m === "HEAD" || m === "OPTIONS") return true;
+  // listPackage uses POST on nodestructure, which is a read-only query. Exact path only.
+  if (m === "POST" && p.split("?")[0] === "/sap/bc/adt/repository/nodestructure") return true;
+  return false; // PUT, DELETE, PATCH, any other POST, and every unknown or future method
+}
+
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+/** TLS agent: verification is always on. No option exists to turn it off. */
+function buildAgent(ca?: string | string[]): https.Agent {
+  if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
+    throw new Error("Refusing to run with NODE_TLS_REJECT_UNAUTHORIZED=0 (TLS verification must stay enabled).");
+  }
+  if (!ca) return new https.Agent(); // default store, plus NODE_EXTRA_CA_CERTS / NODE_USE_SYSTEM_CA if set
+  const extra = Array.isArray(ca) ? ca : [ca];
+  return new https.Agent({ ca: [...tls.rootCertificates, ...extra] }); // add, do not replace, public roots
 }
 
 interface LockResult {
@@ -25,9 +84,17 @@ export class AdtClient {
   private cookies: Map<string, string> = new Map();
   private agent: https.Agent;
 
+  private readonly allowWrites: boolean;
+
   constructor(config: AdtConfig) {
     this.config = config;
-    this.agent = new https.Agent({ rejectUnauthorized: false });
+    this.allowWrites = config.allowWrites === true;
+    // Credentials are sent with every request, so the transport must be https (plain http only to loopback).
+    const u = new URL(config.url);
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && LOOPBACK.has(u.hostname))) {
+      throw new Error("SAP_URL must use https (http is accepted only for loopback test servers).");
+    }
+    this.agent = buildAgent(config.ca);
   }
 
   // ── Cookie Management ──────────────────────────────────────────────
@@ -83,21 +150,52 @@ export class AdtClient {
     extraHeaders?: Record<string, string>,
     body?: string | Buffer
   ): Promise<Response> {
-    const url = `${this.config.url}${path}`;
-    const headers = { ...this.baseHeaders(), ...extraHeaders };
-
-    const opts: RequestInit = {
-      method,
-      headers,
-      agent: this.agent,
-    };
-    if (body) {
-      opts.body = body;
+    // Single choke point: every network call passes here, so no write path can bypass the guard.
+    if (!this.allowWrites && !isReadOnlyRequest(method, path, extraHeaders)) {
+      throw new WriteBlockedError(method, path);
     }
+    const origin = new URL(this.config.url).origin;
+    let url = `${this.config.url}${path}`;
+    let currentMethod = method;
+    let currentBody = body;
 
-    const resp = await fetch(url, opts);
-    this.parseCookies(resp);
-    return resp;
+    // Redirects are followed by hand: same origin only, and the write guard re-runs on every hop,
+    // so credentials never travel to another host and a redirect cannot smuggle in a write.
+    for (let hop = 0; hop < 5; hop++) {
+      const headers = { ...this.baseHeaders(), ...extraHeaders };
+      const opts: RequestInit = {
+        method: currentMethod,
+        headers,
+        redirect: "manual",
+        // https agent only for https URLs (also lets tests use a local http mock).
+        agent: (u: URL) => (u.protocol === "https:" ? this.agent : (undefined as any)),
+      };
+      if (currentBody) {
+        opts.body = currentBody;
+      }
+
+      const resp = await fetch(url, opts);
+      this.parseCookies(resp);
+
+      const loc = resp.headers.get("location");
+      if (![301, 302, 303, 307, 308].includes(resp.status) || !loc) {
+        return resp;
+      }
+      const next = new URL(loc, url);
+      if (next.origin !== origin) {
+        throw new Error(`Blocked redirect to a different origin (${next.origin}); credentials were not sent there.`);
+      }
+      if (resp.status === 303) {
+        currentMethod = "GET";
+        currentBody = undefined;
+      }
+      const nextPath = next.pathname + next.search;
+      if (!this.allowWrites && !isReadOnlyRequest(currentMethod, nextPath, extraHeaders)) {
+        throw new WriteBlockedError(currentMethod, nextPath);
+      }
+      url = next.toString();
+    }
+    throw new Error("Too many redirects.");
   }
 
   // ── CSRF Token ─────────────────────────────────────────────────────

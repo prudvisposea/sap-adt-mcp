@@ -4,7 +4,20 @@ interface AdtConfig {
     password: string;
     client: string;
     language?: string;
+    /** Default deny. Only the exact value `true` (set by the caller) enables writes. */
+    allowWrites?: boolean;
+    /** Extra trusted CA certificate(s) in PEM, for a corporate CA. Added to the public roots. */
+    ca?: string | string[];
 }
+/** Thrown before any network call when a write is attempted while writes are disabled. */
+export declare class WriteBlockedError extends Error {
+    constructor(method: string, path: string);
+}
+/**
+ * Pure allowlist of requests that cannot change anything on the SAP system.
+ * Everything else counts as a write (PUT, DELETE, PATCH, lock/unlock, activation, create).
+ */
+export declare function isReadOnlyRequest(method: string, path: string, headers?: Record<string, string>): boolean;
 interface LockResult {
     lockHandle: string;
     corrNr?: string;
@@ -19,6 +32,7 @@ export declare class AdtClient {
     private csrfToken;
     private cookies;
     private agent;
+    private readonly allowWrites;
     constructor(config: AdtConfig);
     private parseCookies;
     private getCookieHeader;
